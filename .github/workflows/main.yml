@@ -1,0 +1,195 @@
+name: Build Snowfall for macOS 12.7
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Snowfall
+    runs-on: macos-15
+
+    steps:
+      - name: Download source
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select --switch /Applications/Xcode_16.4.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Set minimum macOS version
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("SnowfallApp.xcodeproj/project.pbxproj")
+          s = p.read_text()
+          old = "MACOSX_DEPLOYMENT_TARGET = 13;"
+          new = "MACOSX_DEPLOYMENT_TARGET = 12.7;"
+          if s.count(old) == 2:
+              p.write_text(s.replace(old, new))
+          elif s.count(new) != 2:
+              raise SystemExit("Unexpected deployment target settings")
+          print("Minimum macOS version: 12.7")
+          PY
+
+      - name: Replace unsupported menu component
+        run: |
+          cat > SnowfallApp/Sources/SnowfallApp.swift <<'SWIFT'
+          import AppKit
+          import SwiftUI
+
+          @main
+          struct SnowfallApp: App {
+              @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+
+              var body: some Scene {
+                  SwiftUI.Settings {
+                      EmptyView()
+                  }
+              }
+          }
+
+          final class AppDelegate: NSObject, NSApplicationDelegate {
+              var snowWindows: [NSWindow] = []
+              private var statusItem: NSStatusItem?
+              private var settingsPopover: NSPopover?
+
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  installMenuBarItem()
+                  setupSnowWindows()
+                  NotificationCenter.default.addObserver(
+                      self,
+                      selector: #selector(setupSnowWindows),
+                      name: NSApplication.didChangeScreenParametersNotification,
+                      object: nil
+                  )
+              }
+
+              private func installMenuBarItem() {
+                  let item = NSStatusBar.system.statusItem(
+                      withLength: NSStatusItem.squareLength
+                  )
+                  statusItem = item
+
+                  if let button = item.button {
+                      let image = NSImage(
+                          systemSymbolName: "snowflake",
+                          accessibilityDescription: "Snowfall"
+                      )
+                      image?.isTemplate = true
+                      button.image = image
+                      button.toolTip = "Snowfall"
+                      button.target = self
+                      button.action = #selector(toggleSettingsPopover(_:))
+                  }
+
+                  let popover = NSPopover()
+                  popover.behavior = .transient
+                  popover.animates = true
+                  popover.contentSize = NSSize(width: 320, height: 520)
+                  popover.contentViewController = NSHostingController(
+                      rootView: MenuBarSettings()
+                  )
+                  settingsPopover = popover
+              }
+
+              @objc private func toggleSettingsPopover(_ sender: Any?) {
+                  guard let button = statusItem?.button,
+                        let popover = settingsPopover else { return }
+
+                  if popover.isShown {
+                      popover.performClose(sender)
+                  } else {
+                      popover.show(
+                          relativeTo: button.bounds,
+                          of: button,
+                          preferredEdge: .minY
+                      )
+                  }
+              }
+
+              @objc private func setupSnowWindows() {
+                  snowWindows.forEach { $0.close() }
+                  snowWindows.removeAll()
+
+                  var maxX = CGFloat.leastNormalMagnitude
+                  var maxY = CGFloat.leastNormalMagnitude
+
+                  for screen in NSScreen.screens {
+                      maxX = max(maxX, screen.frame.maxX)
+                      maxY = max(maxY, screen.frame.maxY)
+                  }
+
+                  let globalRect = CGRect(
+                      x: 0, y: 0, width: maxX, height: maxY
+                  )
+
+                  for screen in NSScreen.screens {
+                      createSnowWindow(for: screen, in: globalRect)
+                  }
+              }
+
+              private func createSnowWindow(
+                  for screen: NSScreen,
+                  in globalRect: CGRect
+              ) {
+                  let screenRect = screen.frame
+                  let window = NSWindow(
+                      contentRect: screenRect,
+                      styleMask: [.borderless],
+                      backing: .buffered,
+                      defer: false
+                  )
+
+                  let controller = MetalSnowViewController(
+                      screenRect: screenRect,
+                      globalRect: globalRect,
+                      backingScaleFactor: screen.backingScaleFactor
+                  )
+
+                  window.contentViewController = controller
+                  window.isOpaque = false
+                  window.hasShadow = false
+                  window.backgroundColor = .clear
+                  window.level = .screenSaver
+                  window.collectionBehavior = [
+                      .canJoinAllSpaces,
+                      .fullScreenPrimary,
+                      .ignoresCycle,
+                      .stationary
+                  ]
+                  window.ignoresMouseEvents = true
+                  window.isReleasedWhenClosed = false
+                  window.setFrame(screenRect, display: true)
+                  window.orderFront(nil)
+
+                  snowWindows.append(window)
+              }
+          }
+          SWIFT
+
+      - name: Build application
+        run: |
+          set -o pipefail
+          xcodebuild             -project SnowfallApp.xcodeproj             -scheme SnowfallApp             -configuration Release             -destination 'generic/platform=macOS'             -derivedDataPath "$RUNNER_TEMP/SnowfallBuild"             ARCHS="arm64 x86_64"             ONLY_ACTIVE_ARCH=NO             MACOSX_DEPLOYMENT_TARGET=12.7             CODE_SIGNING_ALLOWED=NO             build
+
+      - name: Package application
+        run: |
+          set -e
+          APP="$RUNNER_TEMP/SnowfallBuild/Build/Products/Release/SnowfallApp.app"
+          test -d "$APP"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent             "$APP" dist/Snowfall-macOS-12.7.zip
+          lipo -info "$APP/Contents/MacOS/SnowfallApp"
+
+      - name: Upload finished application
+        uses: actions/upload-artifact@v4
+        with:
+          name: Snowfall-macOS-12.7
+          path: dist/Snowfall-macOS-12.7.zip
+          retention-days: 7
